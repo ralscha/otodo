@@ -97,6 +97,25 @@ class TodoServiceTest extends AbstractBaseTest {
 		assertThat(todoFromDb).usingRecursiveComparison().isEqualTo(prevTodo);
 	}
 
+	@Test
+	void retriesAndCancelsAnInsertByClientKey() {
+		String token = getUtilService().sendLogin("user@test.com", "password", 200, "USER");
+		String clientKey = java.util.UUID.randomUUID().toString();
+		Todo item = new Todo(-1, 1000, "offline", "", 1234L, clientKey);
+		var insert = new TodoSyncRequest(List.of(item), null, null, null);
+		var first = sendSyncRequest(insert, token).getBody().getInserted().get(-1L);
+		var replay = sendSyncRequest(insert, token).getBody().getInserted().get(-1L);
+		assertThat(first.isReplayed()).isFalse();
+		assertThat(replay.isReplayed()).isTrue();
+		assertThat(replay.getId()).isEqualTo(first.getId());
+		var get = new TodoSyncRequest(null, null, null, Set.of(first.getId()));
+		assertThat(sendSyncRequest(get, token).getBody().getGets().getFirst().getCompletedAt()).isEqualTo(1234L);
+		var cancel = new TodoSyncRequest(null, null, null, null, Set.of(clientKey));
+		sendSyncRequest(cancel, token);
+		sendSyncRequest(cancel, token);
+		assertThat(sendSyncRequest(get, token).getBody().getGets()).isNull();
+	}
+
 	void testUpdate() {
 		getDsl().delete(TODO).execute();
 		AppUserRecord user = getUtilService().getUser("user@test.com");

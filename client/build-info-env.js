@@ -1,14 +1,11 @@
-const packageJson = require('./package.json');
-const packageVersion = packageJson.version;
+const fs = require('node:fs');
+const path = require('node:path');
+const { version } = require('./package.json');
 
-async function updateBuildInfo() {
-  const { replaceInFileSync } = await import('replace-in-file');
-
-  replaceInFileSync({
-    files: './src/environments/environment.prod.ts',
-    from: [/version: '.+'/, /buildTimestamp: .+/],
-    to: [`version: '${packageVersion}'`, `buildTimestamp: ${Math.floor(Date.now() / 1000)}`],
-  });
-}
-
-updateBuildInfo();
+const target = path.join(__dirname, 'src/environments/environment.prod.ts');
+const timestamp = Math.floor(Date.now() / 1000);
+const source = fs.readFileSync(target, 'utf8');
+const updated = source
+  .replace(/version: '[^']*'/, `version: '${version}'`)
+  .replace(/buildTimestamp: \d+/, `buildTimestamp: ${timestamp}`);
+fs.writeFileSync(target, updated);

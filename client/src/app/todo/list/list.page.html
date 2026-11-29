@@ -12,11 +12,17 @@
     <ion-refresher-content />
   </ion-refresher>
 
+  <p aria-live="polite">{{ pending() }} local {{ pending() === 1 ? 'change' : 'changes' }} awaiting sync</p>
+  <label><input type="checkbox" [checked]="todayOnly()" (change)="todayOnly.set(!todayOnly())"> Completed today</label>
   <ion-list lines="full">
     @for (todo of todos(); track todo.id) {
-      <ion-item [detail]="true" routerLink="./edit/{{ todo.id }}">
-        <ion-label>{{ todo.subject }}</ion-label>
-      </ion-item>
+      @if (!todayOnly() || completedToday(todo)) {
+        <ion-item>
+          <input slot="start" type="checkbox" [checked]="!!todo.completedAt" [attr.aria-label]="'Completed: ' + todo.subject"
+            (change)="todoService.toggleCompleted(todo)" />
+          <ion-label><a routerLink="./edit/{{ todo.id }}">{{ todo.subject }}</a></ion-label>
+        </ion-item>
+      }
     }
   </ion-list>
 

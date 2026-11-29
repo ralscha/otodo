@@ -47,9 +47,16 @@ public class TodoSyncResponse {
 
 		private final long ts;
 
-		public NewId(long id, long ts) {
+		private final boolean replayed;
+
+		public NewId(long id, long ts, boolean replayed) {
+			this.replayed = replayed;
 			this.id = id;
 			this.ts = ts;
+		}
+
+		public boolean isReplayed() {
+			return this.replayed;
 		}
 
 		public long getId() {

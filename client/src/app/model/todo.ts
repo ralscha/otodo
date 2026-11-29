@@ -3,4 +3,7 @@ export interface Todo {
   subject: string | null;
   description: string | null;
   ts: number;
+  completedAt?: number;
+  clientKey?: string;
+  revision?: number;
 }

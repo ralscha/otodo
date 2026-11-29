@@ -1,7 +1,9 @@
 import { inject, Service } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
+import { toSignal } from '@angular/core/rxjs-interop';
+import { liveQuery } from 'dexie';
+import { from, lastValueFrom, map, Observable, shareReplay } from 'rxjs';
 import { AppDatabase } from '../model/app-database';
-import { BehaviorSubject, lastValueFrom, Observable } from 'rxjs';
 import { Todo } from '../model/todo';
 import { TodoSyncRequest } from '../model/todo-sync-request';
 import { TodoSyncResponse } from '../model/todo-sync-response';
@@ -9,168 +11,144 @@ import { TodoSyncResponse } from '../model/todo-sync-response';
 @Service()
 export class TodoService {
   private readonly httpClient = inject(HttpClient);
-  private readonly appDatabase = inject(AppDatabase);
-
-  private readonly todosSubject = new BehaviorSubject<Todo[]>([]);
-  private readonly todos$ = this.todosSubject.asObservable();
-
-  private static changed(oldTodo: Todo | undefined, newTodo: Todo): boolean {
-    if (oldTodo !== undefined && oldTodo.subject !== newTodo.subject) {
-      return true;
-    }
-    return oldTodo !== undefined && oldTodo.description !== newTodo.description;
-  }
+  private readonly db = inject(AppDatabase);
+  private readonly rows = from(liveQuery(() => this.db.todos.toArray())).pipe(
+    shareReplay({bufferSize: 1, refCount: true}),
+  );
+  readonly pending = toSignal(this.rows.pipe(map(rows =>
+    rows.filter(t => t.revision || (t.id ?? 0) < 0 || t.ts === -1).length
+  )), {initialValue: 0});
+  private syncing?: Promise<void>;
+  private requested = false;
 
   getTodos(): Observable<Todo[]> {
-    this.updateSubject();
-    return this.todos$;
+    return this.rows.pipe(map(rows => rows.filter(todo => todo.ts !== -1)));
   }
 
   getTodo(id: number): Promise<Todo | undefined> {
-    return this.appDatabase.todos.get(id);
+    return this.db.todos.get(id);
   }
 
   async delete(todo: Todo): Promise<void> {
-    todo.ts = -1;
-    await this.appDatabase.todos.put(todo);
-    this.requestSync().catch((e) => console.log(e));
+    if (todo.id === null) return;
+    const id = todo.id;
+    await this.db.transaction('rw', this.db.todos, async () => {
+      const row = await this.db.todos.get(id);
+      if (row) await this.db.todos.put({...row, ts: -1, revision: (row.revision ?? 0) + 1});
+    });
+    this.syncInBackground();
+  }
+
+  async toggleCompleted(todo: Todo): Promise<void> {
+    if (todo.id === null) return;
+    const id = todo.id;
+    await this.db.transaction('rw', this.db.todos, async () => {
+      const row = await this.db.todos.get(id);
+      if (row && row.ts !== -1) {
+        await this.db.todos.put({...row, completedAt: row.completedAt ? 0 : Date.now(),
+          ts: Math.max(row.ts, Math.floor(Date.now() / 1000)), revision: (row.revision ?? 0) + 1});
+      }
+    });
+    this.syncInBackground();
   }
 
   async save(todo: Todo): Promise<void> {
-    if (!todo.id) {
-      todo.id = await this.getNextNewId();
-      todo.ts = Math.floor(Date.now() / 1000);
-      await this.appDatabase.todos.add(todo);
-      this.requestSync().catch((e) => console.log(e));
-    } else {
-      const oldTodo = await this.appDatabase.todos.get(todo.id);
-      if (TodoService.changed(oldTodo, todo)) {
-        todo.ts = Math.floor(Date.now() / 1000);
-        await this.appDatabase.todos.put(todo);
-        this.requestSync().catch((e) => console.log(e));
+    await this.db.transaction('rw', this.db.todos, async () => {
+      const ts = Math.floor(Date.now() / 1000);
+      if (todo.id === null) {
+        const first = await this.db.todos.toCollection().first();
+        const id = Math.min(0, first?.id ?? 0) - 1;
+        await this.db.todos.add({...todo, id, ts, revision: 1, clientKey: crypto.randomUUID()});
+        return;
       }
-    }
-  }
-
-  async requestSync(): Promise<void> {
-    this.updateSubject();
-
-    const syncViewObject = await lastValueFrom(
-      this.httpClient.get<Record<string, number>>('/be/syncview'),
-    );
-
-    const syncView = new Map<number, number>();
-    Object.entries(syncViewObject).forEach((kv) => syncView.set(parseInt(kv[0], 10), kv[1]));
-
-    const syncRequest: TodoSyncRequest = {
-      inserted: [],
-      updated: [],
-      removed: [],
-      gets: [],
-    };
-
-    const deleteLocal: number[] = [];
-
-    await this.appDatabase.todos.toCollection().each((todo) => {
-      if (todo.id) {
-        const serverTimestamp = syncView.get(todo.id);
-        if (serverTimestamp) {
-          if (todo.ts === -1) {
-            syncRequest.removed.push(todo.id);
-          } else if (todo.ts > serverTimestamp) {
-            syncRequest.updated.push(todo);
-          } else if (todo.ts < serverTimestamp) {
-            syncRequest.gets.push(todo.id);
-          }
-          syncView.delete(todo.id);
-        } else {
-          // not on the server, either insert or delete locally
-          if (todo.id < 0) {
-            syncRequest.inserted.push(todo);
-          } else {
-            deleteLocal.push(todo.id);
-          }
-        }
+      const row = await this.db.todos.get(todo.id);
+      if (row && row.ts !== -1 && (row.subject !== todo.subject || row.description !== todo.description)) {
+        await this.db.todos.put({...row, subject: todo.subject, description: todo.description,
+          ts: Math.max(row.ts, ts), revision: (row.revision ?? 0) + 1});
       }
     });
+    this.syncInBackground();
+  }
 
-    // all these ids are not in our local database, fetch them
-    syncView.forEach((value, key) => syncRequest.gets.push(key));
+  private syncInBackground(): void {
+    // Keep local edits pending when the server is unreachable.
+    void this.requestSync().catch(() => undefined);
+  }
 
-    // delete local todos
-    let deleted = false;
-    for (const id of deleteLocal) {
-      await this.appDatabase.todos.delete(id);
-      deleted = true;
+  requestSync(): Promise<void> {
+    this.requested = true;
+    return this.syncing ??= this.drainSync().finally(() => { this.syncing = undefined; });
+  }
+
+  private async drainSync(): Promise<void> {
+    while (this.requested) {
+      this.requested = false;
+      await this.syncOnce();
     }
+  }
 
-    // if no changes end sync
-    if (
-      syncRequest.inserted.length === 0 &&
-      syncRequest.updated.length === 0 &&
-      syncRequest.removed.length === 0 &&
-      syncRequest.gets.length === 0
-    ) {
-      if (deleted) {
-        this.updateSubject();
+  private async syncOnce(): Promise<void> {
+    const view = await lastValueFrom(this.httpClient.get<Record<string, number>>('/be/syncview'));
+    const request: TodoSyncRequest = { inserted: [], updated: [], removed: [], removedClientKeys: [], gets: [] };
+    const sent = new Map<number, Todo>();
+    const deleted: number[] = [];
+    const removedByKey: number[] = [];
+
+    await this.db.transaction('rw', this.db.todos, async () => {
+      for (const row of await this.db.todos.toArray()) {
+        if (row.id === null) continue;
+        const id = row.id;
+        const remote = view[id];
+        delete view[id];
+        if (id < 0 && row.ts !== -1 && !row.clientKey) {
+          row.clientKey = crypto.randomUUID();
+          await this.db.todos.put(row);
+        }
+        sent.set(id, row);
+        const wire = {id, ts: row.ts, subject: row.subject, description: row.description,
+          completedAt: row.completedAt, clientKey: row.clientKey};
+        if (id < 0 && row.ts !== -1) request.inserted.push(wire);
+        else if (id < 0 && row.clientKey) {
+          // A previous insert may have committed before its response was lost.
+          request.removedClientKeys.push(row.clientKey);
+          removedByKey.push(id);
+        }
+        else if (remote === undefined) deleted.push(id);
+        else if (row.ts === -1) request.removed.push(id);
+        else if (row.revision || row.ts > remote) request.updated.push(wire);
+        else if (row.ts < remote) request.gets.push(id);
       }
-      return Promise.resolve();
-    }
+      await this.db.todos.bulkDelete(deleted);
+    });
+    request.gets.push(...Object.keys(view).map(Number));
+    if (!(request.gets.length || request.updated.length || request.inserted.length || request.removed.length || request.removedClientKeys.length)) return;
 
-    // send sync request to the server
-    const syncResponse = await lastValueFrom(
-      this.httpClient.post<TodoSyncResponse>('/be/sync', syncRequest),
-    );
-
-    await this.appDatabase.transaction('rw', this.appDatabase.todos, async () => {
-      if (syncResponse.gets && syncResponse.gets.length > 0) {
-        await this.appDatabase.todos.bulkPut(syncResponse.gets);
+    const response = await lastValueFrom(this.httpClient.post<TodoSyncResponse>('/be/sync', request));
+    await this.db.transaction('rw', this.db.todos, async () => {
+      for (const incoming of response.gets ?? []) {
+        if (incoming.id === null) continue;
+        const current = await this.db.todos.get(incoming.id);
+        if (current?.revision === sent.get(incoming.id)?.revision) await this.db.todos.put(incoming);
       }
-      if (syncResponse.inserted) {
-        for (const kv of Object.entries(syncResponse.inserted)) {
-          const oldId = parseInt(kv[0], 10);
-          const todoFromDb = await this.appDatabase.todos.get(oldId);
-          if (todoFromDb) {
-            todoFromDb.id = kv[1].id;
-            todoFromDb.ts = kv[1].ts;
-            await this.appDatabase.todos.delete(oldId);
-            await this.appDatabase.todos.add(todoFromDb);
-          }
+      for (const [key, ack] of Object.entries(response.inserted ?? {})) {
+        const id = Number(key);
+        const current = await this.db.todos.get(id);
+        if (!current) continue;
+        const unchanged = sent.get(id)?.revision === current.revision;
+        await this.db.todos.delete(id);
+        const pending = !unchanged || ack.replayed;
+        const ts = current.ts === -1 ? -1 : pending ? Math.max(current.ts, ack.ts) : ack.ts;
+        await this.db.todos.put({...current, id: ack.id, ts, revision: pending ? (current.revision || 1) : 0});
+        if (pending) this.requested = true;
+      }
+      for (const [key, ts] of Object.entries(response.updated ?? {})) {
+        const id = Number(key);
+        const current = await this.db.todos.get(id);
+        if (current && current.revision === sent.get(id)?.revision) {
+          await this.db.todos.update(id, {ts, revision: 0});
         }
       }
-      if (syncResponse.updated) {
-        Object.entries(syncResponse.updated).forEach(
-          async (kv) => await this.appDatabase.todos.update(parseInt(kv[0], 10), { ts: kv[1] }),
-        );
-      }
-      if (syncResponse.removed) {
-        syncResponse.removed.forEach(async (id) => await this.appDatabase.todos.delete(id));
-      }
+      await this.db.todos.bulkDelete([...removedByKey, ...(response.removed ?? [])]);
     });
-
-    this.updateSubject();
-    return Promise.resolve();
-  }
-
-  private updateSubject(): void {
-    this.appDatabase.todos
-      .where('ts')
-      .notEqual(-1)
-      .toArray()
-      .then((todos) => {
-        this.todosSubject.next(todos);
-      });
-  }
-
-  private async getNextNewId(): Promise<number> {
-    const first = await this.appDatabase.todos.toCollection().first();
-    if (first && first.id) {
-      if (first.id > 0) {
-        return -1;
-      } else {
-        return first.id - 1;
-      }
-    }
-    return -1;
   }
 }

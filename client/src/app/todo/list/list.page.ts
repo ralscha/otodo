@@ -1,4 +1,4 @@
-import { Component, inject, OnInit } from '@angular/core';
+import { Component, inject, OnInit, signal } from '@angular/core';
 import { toSignal } from '@angular/core/rxjs-interop';
 import { TodoService } from '../../service/todo.service';
 import { RouterLink } from '@angular/router';
@@ -44,14 +44,21 @@ import {
   ],
 })
 export class ListPage implements OnInit {
-  private readonly todoService = inject(TodoService);
+  readonly todoService = inject(TodoService);
+  readonly todayOnly = signal(false);
+  readonly pending = this.todoService.pending;
+
+  completedToday(todo: { completedAt?: number }): boolean {
+    return !!todo.completedAt && new Date(todo.completedAt).toDateString() === new Date().toDateString();
+  }
+
   todos = toSignal(this.todoService.getTodos(), { initialValue: [] });
 
   ngOnInit(): void {
-    this.todoService.requestSync();
+    void this.todoService.requestSync().catch(() => undefined);
   }
 
   refresh(event: Event): void {
-    this.todoService.requestSync().finally(() => (event as CustomEvent).detail.complete());
+    void this.todoService.requestSync().catch(() => undefined).finally(() => (event as CustomEvent).detail.complete());
   }
 }
